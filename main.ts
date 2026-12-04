@@ -1,38 +1,43 @@
-// Nonogram solver v3 — belief propagation + batch decimation + probe-verified
-// backtracking + line-placement DFS.
+// Nonogram solver v4 — portfolio: a line-placement DFS phase (v3's finisher,
+// which solves the practice set) plus a cell-branching DFS with node probing
+// (which solves the fresh-set instances v3 misses: fresh2-i008, fresh3-i007,
+// fresh4-i010). The scored set is drawn from drand after close, so only
+// fresh-set robustness can raise the expected score; practice is already at
+// ceiling (1,000,000) and must not regress.
 //
-// Approach (built and verified from scratch for this entry; v2 + two fixes
-// for the one instance v2 missed, i008):
-//   1. Exact line solving (forward/backward DP over clue placements) propagated
-//      to a fixpoint. This alone finishes the small and medium tiers.
-//   2. Belief propagation over the lines: each line's exact weighted marginals
-//      (computed once per line per sweep, with the cell's own incoming weight
-//      divided out) are exchanged between rows and columns until they settle.
-//      The resulting beliefs are far more accurate than any single line can
-//      give on its own, and they rank the cells by how determined they are.
-//   3. Batch decimation: only (near-)certain cells are fixed, a batch at a
-//      time (a few hundred per round), with propagation after each round.
-//      v3 fixes only cells with |belief - 0.5| > 0.4999 (belief outside
-//      [0.0001, 0.9999]); v2's 0.495 threshold fixed cells BP was wrong
-//      about on i008, poisoning the whole search.
-//   4. Probe verification: when decimation stalls, a full single-cell probe
-//      pass runs on the stalled grid. Probing is SOUND: a cell forced by a
-//      one-sided contradiction is certainly correct, and a cell that
-//      contradicts both ways PROVES the decimated grid has no solution.
-//      On such proof the DFS is skipped entirely and the search backtracks
-//      (a batch's least-confident cell flipped) instead of burning its
-//      budget wandering an unsatisfiable tree — that wandering is exactly
-//      how v2 lost i008. Probe-forced cells are applied to the DFS root.
-//   5. Line-placement DFS finisher: once no cell is confident enough to fix,
-//      branch on the line with the fewest placements, trying placements in
-//      belief order, with propagation at every node. The DFS gets a capped
-//      sub-budget per attempt; exhausting it backtracks and re-decimates
-//      instead of giving up on the instance.
-//   6. Decimation portfolio: the whole decimate+probe+DFS attempt loop runs
-//      first with 200-cell batches, then (if that config is exhausted) with
-//      50-cell batches from a fresh start. Batch size is the difference
-//      between a repairable decimation and a poisoned one, and the two
-//      sizes fail on different instances, so the portfolio covers both.
+// Why a portfolio: the two finishers fail on DIFFERENT instances.
+//   * Line DFS branches on a whole line's placements (fewest first, in
+//     belief order). It is cheap per node and solves the practice set
+//     (including practice i008) in a handful of nodes — but on fresh2-i008
+//     it burns its budget enumerating placements while scanning lines.
+//   * Cell DFS branches on one cell (first unknown of the fewest-unknown
+//     line, belief order) and runs a targeted node probe at every node:
+//     the probe mirrors the kit's probe() (repeat passes to fixpoint,
+//     adopt the whole winning trial grid on a one-sided contradiction,
+//     trial-agreement cells + immediate re-solve). The kit's full-probe
+//     search solves fresh2-i008 from the residue in 51 nodes; the
+//     propagation-only line DFS needs >>14,400 nodes and never solves.
+//     But the node probe is aggressive: on a poisoned decimation it
+//     contradicts at the root, and the repair below can gut the decimation
+//     (practice i008), so the line DFS runs FIRST as the cheap path.
+//   * Decimation is belief propagation (exact weighted line marginals,
+//     messages exchanged between rows and columns) + batch fixing of only
+//     (near-)certain cells (|belief - 0.5| > 0.4999), a batch at a time.
+//   * Probe verification is SOUND: a cell forced by a one-sided
+//     contradiction is certainly correct; a cell contradicting both ways
+//     PROVES the decimated grid has no solution, so the DFS is skipped and
+//     the search backtracks instead of wandering an unsatisfiable tree.
+//   * Two-stage backtrack (phase B only): stage 1 flips the
+//     least-confident cell of the top frame (v3's repair — fixes most
+//     contradictions cheaply). Stage 2 runs only when stage 1 demonstrably
+//     failed: it unwinds to the culprit frame and repairs it by probing
+//     the opposite of each cell — a cell whose frame value is PROVEN
+//     (opposite contradicts) is kept, the rest are unfixed and quarantined
+//     so BP cannot re-fix the same wrong value. That repair is what solves
+//     fresh3-i007, whose decimation contradicts immediately (a wrong cell
+//     buried deep in the stack, unreachable by one flip per attempt).
+//     Stage 2 alone guts the decimation on practice i008, which is why it
+//     is confined to phase B after the line-DFS phase has had its chance.
 //
 // Everything is deterministic: every limit is a work counter (line solves,
 // placements enumerated, BP iterations), never the clock, never a random
@@ -520,11 +525,209 @@ function enumPlacements(line, clue, limit, cb) {
   return count;
 }
 
-// ---- DFS finisher: branch on the line with the fewest placements ----
-// B is a SHARED {left} work budget (decremented in place, so the cap is
-// global across the whole recursion, not per branch). belief orders the
-// placements most-likely-first. Returns {status, grid?, work}.
+// ---- v4g node probe: targeted single-cell probing at DFS nodes ----
+// The kit's search (cell DFS + FULL probing at every node) solves fresh2-i008
+// from the residue in 51 nodes / 407k work, while propagation-only DFS needs
+// >>14,400 nodes and never solves. Full probing per node costs ~8k work
+// (a full pass over ~600 unknowns) — unaffordable. This probe covers only
+// the K most-constrained unknown cells (fewest-unknown lines first), one
+// pass, seeded propagation, contradiction + trial-agreement forcing, bounded
+// by the shared budget. A probe that forces a cell or finds a contradiction
+// prunes the subtree that propagation alone cannot see.
+const NODE_PROBE_K = 100000;
+// Node probe mirroring the kit's probe(): repeat passes until a full pass
+// moves nothing; adopt the whole winning trial grid on a one-sided
+// contradiction; set trial-agreement cells and re-solve immediately.
+function nodeProbe(pz, grid, ls, B, cells) {
+  const W = pz.width;
+  const H = pz.height;
+  const gP = grid.slice();
+  let forced = 0;
+  let bothBad = 0;
+  let r = propagate(pz, gP, ls, B.left);
+  B.left -= r.work;
+  if (r.status !== "stuck") return { status: r.status, grid: gP, forced, bothBad };
+  for (let moved = true; moved; ) {
+    moved = false;
+    for (const cell of cells) {
+      if (B.left <= 0) return { status: "budget", grid: gP, forced, bothBad };
+      if (gP[cell] !== UNKNOWN) continue;
+      const y = (cell / W) | 0;
+      const x = cell % W;
+      const trials = [];
+      for (const v of [FILLED, EMPTY]) {
+        const g2 = gP.slice();
+        g2[cell] = v;
+        const dr = new Uint8Array(H);
+        dr[y] = 1;
+        const dc = new Uint8Array(W);
+        dc[x] = 1;
+        const pr = propagate(pz, g2, ls, B.left, dr, dc);
+        B.left -= pr.work;
+        trials.push({ status: pr.status, grid: g2 });
+        if (pr.status === "solved") return { status: "solved", grid: g2, forced, bothBad };
+        if (B.left <= 0) return { status: "budget", grid: gP, forced, bothBad };
+      }
+      const [a, b] = trials;
+      if (a.status === "contradiction" && b.status === "contradiction") {
+        bothBad++;
+        return { status: "contradiction", grid: gP, forced, bothBad };
+      }
+      let changed = false;
+      if (a.status === "contradiction") {
+        let newly = 0;
+        for (let i = 0; i < gP.length; i++) if (gP[i] === UNKNOWN && b.grid[i] !== UNKNOWN) newly++;
+        gP.set(b.grid);
+        forced += newly;
+        changed = true;
+      } else if (b.status === "contradiction") {
+        let newly = 0;
+        for (let i = 0; i < gP.length; i++) if (gP[i] === UNKNOWN && a.grid[i] !== UNKNOWN) newly++;
+        gP.set(a.grid);
+        forced += newly;
+        changed = true;
+      } else {
+        for (let i = 0; i < gP.length; i++) {
+          if (gP[i] === UNKNOWN && a.grid[i] !== UNKNOWN && a.grid[i] === b.grid[i]) {
+            gP[i] = a.grid[i];
+            forced++;
+            changed = true;
+          }
+        }
+        if (changed) {
+          const pr2 = propagate(pz, gP, ls, B.left);
+          B.left -= pr2.work;
+          if (pr2.status !== "stuck") return { status: pr2.status, grid: gP, forced, bothBad };
+          if (B.left <= 0) return { status: "budget", grid: gP, forced, bothBad };
+        }
+      }
+      if (changed) moved = true;
+    }
+  }
+  return { status: "stuck", grid: gP, forced, bothBad };
+}
+
+// ---- v4g DFS: cell branching (kit style) + node probing ----
+// Branch on the first unknown cell of the fewest-unknown line; values tried
+// in BP-belief order. At every node, a targeted probe runs first.
 function dfsFinish(pz, grid, ls, B, belief) {
+  const W = pz.width;
+  const H = pz.height;
+  const work = { lineSolves: 0, nodes: 0, probes: 0, probeForced: 0, maxDepth: 0 };
+  function pickCell(g) {
+    let best = -1;
+    let bestCount = Infinity;
+    for (let y = 0; y < H; y++) {
+      let n = 0;
+      let first = -1;
+      for (let x = 0; x < W; x++) if (g[y * W + x] === UNKNOWN) { n++; if (first < 0) first = y * W + x; }
+      if (n > 0 && n < bestCount) { bestCount = n; best = first; }
+    }
+    for (let x = 0; x < W; x++) {
+      let n = 0;
+      let first = -1;
+      for (let y = 0; y < H; y++) if (g[y * W + x] === UNKNOWN) { n++; if (first < 0) first = y * W + x; }
+      if (n > 0 && n < bestCount) { bestCount = n; best = first; }
+    }
+    return best;
+  }
+  function probeCells(g) {
+    // unknown cells on the most-constrained lines, up to NODE_PROBE_K
+    const lines = [];
+    for (let y = 0; y < H; y++) {
+      let n = 0;
+      for (let x = 0; x < W; x++) if (g[y * W + x] === UNKNOWN) n++;
+      if (n > 0) lines.push([n, y, true]);
+    }
+    for (let x = 0; x < W; x++) {
+      let n = 0;
+      for (let y = 0; y < H; y++) if (g[y * W + x] === UNKNOWN) n++;
+      if (n > 0) lines.push([n, x, false]);
+    }
+    lines.sort((a, b) => a[0] - b[0]);
+    const cells = [];
+    const seen = new Set();
+    for (const [, idx, isRow] of lines) {
+      if (cells.length >= NODE_PROBE_K) break;
+      if (isRow) {
+        for (let x = 0; x < W && cells.length < NODE_PROBE_K; x++) {
+          const c = idx * W + x;
+          if (g[c] === UNKNOWN && !seen.has(c)) { seen.add(c); cells.push(c); }
+        }
+      } else {
+        for (let y = 0; y < H && cells.length < NODE_PROBE_K; y++) {
+          const c = y * W + idx;
+          if (g[c] === UNKNOWN && !seen.has(c)) { seen.add(c); cells.push(c); }
+        }
+      }
+    }
+    return cells;
+  }
+  function rec(g, dr, dc, depth) {
+    work.nodes++;
+    if (depth > work.maxDepth) work.maxDepth = depth;
+    const pr = propagate(pz, g, ls, B.left, dr, dc);
+    work.lineSolves += pr.work;
+    B.left -= pr.work;
+    if (pr.status === "solved") return { status: "solved", grid: g };
+    if (pr.status === "contradiction") return { status: "contradiction" };
+    if (B.left <= 0) return { status: "budget" };
+    // targeted probe at this node
+    const cells = probeCells(g);
+    if (cells.length > 0) {
+      const pb = { left: Math.min(B.left, 60000) };
+      const pv = nodeProbe(pz, g, ls, pb, cells);
+      const used = Math.min(B.left, 60000) - pb.left;
+      B.left -= used;
+      work.lineSolves += used;
+      work.probes++;
+      work.probeForced += pv.forced;
+      if (pv.status === "solved") return { status: "solved", grid: pv.grid };
+      if (pv.status === "contradiction") return { status: "contradiction" };
+      if (pv.forced > 0) {
+        // probe forced cells: re-propagate from the tightened grid
+        const dr2 = new Uint8Array(H);
+        const dc2 = new Uint8Array(W);
+        for (let i = 0; i < g.length; i++) {
+          if (pv.grid[i] !== g[i]) { dr2[(i / W) | 0] = 1; dc2[i % W] = 1; }
+        }
+        return rec(pv.grid, dr2, dc2, depth);
+      }
+    }
+    if (B.left <= 0) return { status: "budget" };
+    const cell = pickCell(g);
+    if (cell < 0) return { status: "stuck" };
+    const y = (cell / W) | 0;
+    const x = cell % W;
+    const b = belief ? belief[cell] : 0.5;
+    const order = [FILLED, EMPTY];
+    for (const v of order) {
+      const g2 = g.slice();
+      g2[cell] = v;
+      const dr2 = new Uint8Array(H);
+      dr2[y] = 1;
+      const dc2 = new Uint8Array(W);
+      dc2[x] = 1;
+      const res = rec(g2, dr2, dc2, depth + 1);
+      if (res.status === "solved") return res;
+      if (res.status === "budget") return res;
+    }
+    return { status: "contradiction" };
+  }
+  const res = rec(grid.slice(), undefined, undefined, 0);
+  res.work = work;
+  return res;
+}
+
+// ---- phase A finisher: line-placement DFS ----
+// Branch on the line with the fewest placements (>1), trying placements in
+// BP-belief order (log-likelihood of the placement under the belief), with
+// propagation at every node. A line with exactly one placement is applied
+// immediately instead of branching. A line whose placement count hits the
+// cap (65) is only branched on when every line with unknowns is capped
+// (its placement set is incomplete). This is the cheap finisher that
+// solves the practice set; it is tried first, before the heavier cell DFS.
+function dfsFinishLine(pz, grid, ls, B, belief) {
   const W = pz.width;
   const H = pz.height;
   const work = { lineSolves: 0, placements: 0, nodes: 0 };
@@ -549,8 +752,6 @@ function dfsFinish(pz, grid, ls, B, belief) {
       work.placements += cnt;
       B.left -= cnt;
       if (cnt === 0) return false;
-      // A capped line's placement set is incomplete: never branch on it
-      // unless every line with unknowns is capped.
       if (cnt >= 65) {
         if (!fallback) fallback = { isRow, idx, line: line.slice(), clue };
         return true;
@@ -692,145 +893,220 @@ function probeVerify(pz, grid, ls, B) {
   return { status: prF.status === "budget" ? "budget" : "stuck", grid: gP, bothBad };
 }
 
-// ---- solve one puzzle ----
+// ---- solve one puzzle: two-phase portfolio ----
+// Phase A (cheap path): decimate + probe-verify + LINE-placement DFS, with
+// the simple single-flip backtrack. This solves the practice set and most
+// fresh instances quickly. It gets a capped budget (150k work); if it has
+// not solved by then, phase B takes over with a fresh full budget.
+// Phase B (heavy path): the same decimation, but the finisher is the
+// CELL-branching DFS with node probing, and the backtrack is two-stage
+// (single flip, then probe-repair of the culprit frame). This solves the
+// fresh-set instances phase A misses (fresh2-i008, fresh3-i007, fresh4-i010).
 // Returns {status, grid, belief}. grid may still hold UNKNOWN cells when
 // unsolved; belief (when present) is the last BP belief for fallback fills.
 function solveOne(pz, budget) {
   const ls = new LineSolver(Math.max(pz.width, pz.height));
-  const B = { left: budget };
-  let THRESH = 0.4999; // only (near-)certain cells are batch-fixed (per config)
-  let BATCH = 200; // most-confident cells per round (per config)
-  const MAX_BT = 200;
+  const PHASE_A_BUDGET = 150000;
 
   const g0 = new Int8Array(pz.width * pz.height);
-  const pr0 = propagate(pz, g0, ls, B.left);
-  B.left -= pr0.work;
+  const pr0 = propagate(pz, g0, ls, budget);
   if (pr0.status === "solved") return { status: "solved", grid: g0, belief: null };
   if (pr0.status === "contradiction") return { status: "contradiction", grid: g0, belief: null };
 
-  let fixed = g0.slice();
-  let stack = []; // frames: {before, cells, vals, confs, flipped}
-  let msgs = null;
-  let belief = null;
+  // One phase of the portfolio: decimate + probe-verify + DFS, with the
+  // given finisher, backtrack mode, budget and attempt limit.
+  // dfsFn: (pz, grid, ls, B, belief) -> {status, grid, work}
+  // twoStage: false = simple single-flip backtrack (phase A),
+  //           true  = flip, then probe-repair of the culprit frame (phase B)
+  function runPhase(dfsFn, twoStage, phaseBudget, dfsCap, maxAttempts) {
+    const B = { left: phaseBudget };
+    let THRESH = 0.4999; // only (near-)certain cells are batch-fixed (per config)
+    let BATCH = 200; // most-confident cells per round (per config)
+    const MAX_BT = 200;
+    let fixed = g0.slice();
+    let stack = []; // frames: {before, cells, vals, confs, flipped}
+    let quarantine = new Set(); // cells unfixed by a stage-2 repair: BP must not re-fix them
+    let msgs = null;
+    let belief = null;
+    let btSolved = null;
 
-  // Backtrack: pop the top frame; if unflipped, re-apply its batch with the
-  // least-confident cell flipped; if already flipped, discard and pop deeper.
-  // Returns false when the stack is exhausted.
-  function backtrack() {
-    let guard = 0;
-    while (stack.length > 0) {
-      const f = stack.pop();
-      if (++guard > MAX_BT) return false;
-      fixed = f.before.slice();
-      if (!f.flipped) {
-        let li = 0;
-        for (let i = 1; i < f.cells.length; i++) if (f.confs[i] < f.confs[li]) li = i;
-        f.flipped = true;
-        for (let i = 0; i < f.cells.length; i++) {
-          fixed[f.cells[i]] = i === li ? (f.vals[i] === FILLED ? EMPTY : FILLED) : f.vals[i];
+    function backtrack() {
+      let guard = 0;
+      while (stack.length > 0) {
+        const f = stack.pop();
+        if (++guard > MAX_BT) return false;
+        fixed = f.before.slice();
+        const g = fixed.slice();
+        const pr = propagate(pz, g, ls, B.left);
+        B.left -= pr.work;
+        if (pr.status === "contradiction") continue; // culprit is deeper
+        if (pr.status === "solved") { btSolved = g; return "solved"; }
+        if (!f.flipped) {
+          // Stage 1: flip the least-confident cell of the frame.
+          let li = 0;
+          for (let i = 1; i < f.cells.length; i++) if (f.confs[i] < f.confs[li]) li = i;
+          f.flipped = true;
+          for (let i = 0; i < f.cells.length; i++) {
+            fixed[f.cells[i]] = i === li ? (f.vals[i] === FILLED ? EMPTY : FILLED) : f.vals[i];
+          }
+          stack.push(f);
+          msgs = null;
+          return true;
         }
-        stack.push(f);
-        msgs = null; // beliefs were computed for the old state
+        if (!twoStage) continue; // phase A: a flipped frame is discarded, unwind deeper
+        // Stage 2 (phase B only): the frame was already flipped and still
+        // contradicts. Repair it by probing the opposite of each cell: a
+        // cell whose frame value is PROVEN (opposite contradicts) is kept,
+        // the rest are unfixed and quarantined so BP cannot re-fix the
+        // same wrong value.
+        const S = fixed.slice();
+        const keptCells = [];
+        const keptVals = [];
+        const keptConfs = [];
+        let suspect = 0;
+        for (let k = 0; k < f.cells.length; k++) {
+          const cell = f.cells[k];
+          const v = f.vals[k];
+          const y = (cell / pz.width) | 0;
+          const x = cell % pz.width;
+          const g2 = S.slice();
+          g2[cell] = v === FILLED ? EMPTY : FILLED;
+          const dr = new Uint8Array(pz.height);
+          dr[y] = 1;
+          const dc = new Uint8Array(pz.width);
+          dc[x] = 1;
+          const pr2 = propagate(pz, g2, ls, B.left, dr, dc);
+          B.left -= pr2.work;
+          if (pr2.status === "contradiction") {
+            S[cell] = v;
+            keptCells.push(cell);
+            keptVals.push(v);
+            keptConfs.push(f.confs[k]);
+          } else {
+            S[cell] = UNKNOWN;
+            quarantine.add(cell);
+            suspect++;
+          }
+          if (B.left <= 0) return "budget";
+        }
+        if (suspect === 0) {
+          // No cell unproven: joint error / culprit deeper. Discard and unwind.
+          msgs = null;
+          continue;
+        }
+        fixed = S;
+        stack.push({ before: f.before.slice(), cells: keptCells, vals: keptVals, confs: keptConfs, flipped: true });
+        msgs = null;
         return true;
       }
+      return false;
     }
-    return false;
+
+    // Decimate until stall (no confident cells), solved, or contradiction.
+    function decimate() {
+      for (let round = 0; round < 300; round++) {
+        const g = fixed.slice();
+        const pr = propagate(pz, g, ls, B.left);
+        B.left -= pr.work;
+        if (pr.status === "solved") return { outcome: "solved", grid: g };
+        if (pr.status === "contradiction") return { outcome: "contradiction" };
+        if (B.left <= 0) return { outcome: "budget" };
+        const cur = bpRun(pz, g, msgs, msgs ? 8 : 30, 2e-3, 0.51);
+        B.left -= cur.iters * 130;
+        if (cur.contradiction) return { outcome: "contradiction" };
+        msgs = cur;
+        belief = cur.belief;
+        const cands = [];
+        for (let i = 0; i < g.length; i++) {
+          if (g[i] !== UNKNOWN || quarantine.has(i)) continue;
+          const c = Math.abs(cur.belief[i] - 0.5);
+          if (c > THRESH) cands.push([c, i]);
+        }
+        if (cands.length === 0) return { outcome: "stalled", grid: g };
+        cands.sort((a, b) => b[0] - a[0]);
+        const take = cands.slice(0, BATCH);
+        const frame = { before: fixed.slice(), cells: [], vals: [], confs: [], flipped: false };
+        for (const [c, i] of take) {
+          frame.cells.push(i);
+          frame.vals.push(cur.belief[i] > 0.5 ? FILLED : EMPTY);
+          frame.confs.push(c);
+        }
+        stack.push(frame);
+        for (let k = 0; k < frame.cells.length; k++) fixed[frame.cells[k]] = frame.vals[k];
+      }
+      return { outcome: "round-cap" };
+    }
+
+    // Decimation portfolio: 200-cell batches first (fast; most cells per BP
+    // round), then 50-cell batches from a fresh start (localises the damage
+    // of one wrong cell). Each config restarts decimation from the initial
+    // propagated grid; all work is charged to the phase budget.
+    const CONFIGS = [
+      { thresh: 0.4999, batch: 200 },
+      { thresh: 0.4999, batch: 50 },
+    ];
+    for (const cfg of CONFIGS) {
+      THRESH = cfg.thresh;
+      BATCH = cfg.batch;
+      fixed = g0.slice();
+      stack = [];
+      quarantine = new Set();
+      msgs = null;
+      belief = null;
+      let exhausted = false;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const d = decimate();
+        if (d.outcome === "solved") return { status: "solved", grid: d.grid, belief };
+        if (d.outcome === "budget") return { status: "budget", grid: fixed, belief };
+        if (d.outcome === "round-cap") return { status: "round-cap", grid: fixed, belief };
+        if (d.outcome === "contradiction") {
+          const bt = backtrack();
+          if (bt === "solved") return { status: "solved", grid: btSolved, belief };
+          if (bt === "budget") return { status: "budget", grid: fixed, belief };
+          if (!bt) { exhausted = true; break; }
+          continue;
+        }
+        // Stalled: probe-verify the decimated grid before any DFS. A
+        // both-ways contradiction proves the decimation itself is wrong:
+        // skip the DFS and backtrack instead.
+        const pv = probeVerify(pz, d.grid, ls, B);
+        if (pv.status === "solved") return { status: "solved", grid: pv.grid, belief };
+        if (pv.status === "budget") return { status: "budget", grid: fixed, belief };
+        if (pv.status === "contradiction") {
+          const bt = backtrack();
+          if (bt === "solved") return { status: "solved", grid: btSolved, belief };
+          if (bt === "budget") return { status: "budget", grid: fixed, belief };
+          if (!bt) { exhausted = true; break; }
+          continue;
+        }
+        // Stalled and probe-sound: DFS finisher on the probe-tightened
+        // grid, with a capped sub-budget so a wandering DFS leaves room
+        // to retry.
+        const bBefore = B.left;
+        B.left = Math.min(B.left, dfsCap);
+        const fin = dfsFn(pz, pv.grid, ls, B, belief);
+        B.left = bBefore - (Math.min(bBefore, dfsCap) - B.left);
+        if (fin.status === "solved") return { status: "solved", grid: fin.grid, belief };
+        // DFS budget, contradiction, or stuck: a decimated cell is wrong
+        // (or the DFS needs a different decimation) — backtrack and
+        // re-decimate.
+        const bt2 = backtrack();
+        if (bt2 === "solved") return { status: "solved", grid: btSolved, belief };
+        if (bt2 === "budget") return { status: "budget", grid: fixed, belief };
+        if (!bt2) { exhausted = true; break; }
+      }
+      if (!exhausted) continue; // attempts ran out: this config is spent; try the next one
+    }
+    return { status: "config-cap", grid: fixed, belief };
   }
 
-  // Decimate until stall (no confident cells), solved, or contradiction.
-  function decimate() {
-    for (let round = 0; round < 300; round++) {
-      const g = fixed.slice();
-      const pr = propagate(pz, g, ls, B.left);
-      B.left -= pr.work;
-      if (pr.status === "solved") return { outcome: "solved", grid: g };
-      if (pr.status === "contradiction") return { outcome: "contradiction" };
-      if (B.left <= 0) return { outcome: "budget" };
-      const cur = bpRun(pz, g, msgs, msgs ? 8 : 30, 2e-3, 0.51);
-      B.left -= cur.iters * 130;
-      if (cur.contradiction) return { outcome: "contradiction" };
-      msgs = cur;
-      belief = cur.belief;
-      const cands = [];
-      for (let i = 0; i < g.length; i++) {
-        if (g[i] !== UNKNOWN) continue;
-        const c = Math.abs(cur.belief[i] - 0.5);
-        if (c > THRESH) cands.push([c, i]);
-      }
-      if (cands.length === 0) return { outcome: "stalled", grid: g };
-      cands.sort((a, b) => b[0] - a[0]);
-      const take = cands.slice(0, BATCH);
-      const frame = { before: fixed.slice(), cells: [], vals: [], confs: [], flipped: false };
-      for (const [c, i] of take) {
-        frame.cells.push(i);
-        frame.vals.push(cur.belief[i] > 0.5 ? FILLED : EMPTY);
-        frame.confs.push(c);
-      }
-      stack.push(frame);
-      for (let k = 0; k < frame.cells.length; k++) fixed[frame.cells[k]] = frame.vals[k];
-    }
-    return { outcome: "round-cap" };
-  }
-
-  const DFS_CAP = 120000; // max work the DFS finisher may spend per attempt
-  // Decimation portfolio, tried in order. Batch size matters: a 200-cell
-  // batch fixes the most cells per BP round (fast; solves the practice set
-  // including i008), but one wrong cell in a big batch can poison the whole
-  // decimation past what single-cell backtracking can repair (fresh-set
-  // i009 contradicts during decimation at any threshold with BATCH=200).
-  // A 50-cell batch localises the damage and solves that case. Each config
-  // restarts decimation from the initial propagated grid; all work is
-  // charged to the shared budget B, so the portfolio is work-bounded.
-  const CONFIGS = [
-    { thresh: 0.4999, batch: 200 },
-    { thresh: 0.4999, batch: 50 },
-  ];
-  for (const cfg of CONFIGS) {
-    THRESH = cfg.thresh;
-    BATCH = cfg.batch;
-    fixed = g0.slice();
-    stack = [];
-    msgs = null;
-    belief = null;
-    let exhausted = false;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const d = decimate();
-      if (d.outcome === "solved") return { status: "solved", grid: d.grid, belief };
-      if (d.outcome === "budget") return { status: "budget", grid: fixed, belief };
-      if (d.outcome === "round-cap") return { status: "round-cap", grid: fixed, belief };
-      if (d.outcome === "contradiction") {
-        if (!backtrack()) { exhausted = true; break; }
-        continue;
-      }
-      // Stalled: probe-verify the decimated grid before any DFS. A both-ways
-      // contradiction proves the decimation itself is wrong: skip the DFS
-      // (it would wander an unsatisfiable tree) and backtrack instead.
-      const pv = probeVerify(pz, d.grid, ls, B);
-      if (pv.status === "solved") return { status: "solved", grid: pv.grid, belief };
-      if (pv.status === "budget") return { status: "budget", grid: fixed, belief };
-      if (pv.status === "contradiction") {
-        if (!backtrack()) { exhausted = true; break; }
-        continue;
-      }
-      // Stalled and probe-sound: DFS finisher on the probe-tightened grid,
-      // with a capped sub-budget so a wandering DFS leaves room to retry.
-      const bBefore = B.left;
-      B.left = Math.min(B.left, DFS_CAP);
-      const fin = dfsFinish(pz, pv.grid, ls, B, belief);
-      B.left = bBefore - (Math.min(bBefore, DFS_CAP) - B.left);
-      if (fin.status === "solved") return { status: "solved", grid: fin.grid, belief };
-      // DFS budget, contradiction, or stuck: a decimated cell is wrong (or
-      // the DFS needs a different decimation) — backtrack and re-decimate.
-      if (!backtrack()) { exhausted = true; break; }
-    }
-    if (!exhausted) {
-      // Attempts ran out without solving and without exhausting the stack:
-      // this config is spent; try the next one.
-      continue;
-    }
-    // Stack exhausted under this config: try the next one.
-  }
-  return { status: "config-cap", grid: fixed, belief };
+  // Phase A: line-placement DFS, simple backtrack, capped budget.
+  const a = runPhase(dfsFinishLine, false, PHASE_A_BUDGET, 120000, 4);
+  if (a.status === "solved") return a;
+  // Phase B: cell DFS with node probing, two-stage backtrack, full budget.
+  const b = runPhase(dfsFinish, true, budget, 580000, 8);
+  if (b.status === "solved") return b;
+  return b;
 }
 
 // ---- driver: solve every instance in one run, smallest first ----
